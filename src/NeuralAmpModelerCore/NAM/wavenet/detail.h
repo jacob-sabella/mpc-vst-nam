@@ -152,6 +152,24 @@ public:
         std::make_unique<FiLM>(params.condition_size, params.head1x1_params.out_channels,
                                params.head1x1_post_film_params.shift, params.head1x1_post_film_params.groups);
     }
+#ifdef NAM_HAVE_NEON_GEMM
+    // mpc-vst-nam: the A1/A2 layer shape (no gating, FiLM or head 1x1; a layer 1x1; fast tanh or leaky ReLU) runs as
+    // two fused NEON passes. Channel counts and weight layouts are checked again in ProcessNeon.
+    _neon_ok = params.gating_mode == GatingMode::NONE && !params.head1x1_params.active
+               && params.layer1x1_params.active && !_conv_pre_film && !_conv_post_film && !_input_mixin_pre_film
+               && !_input_mixin_post_film && !_activation_pre_film && !_activation_post_film && !_layer1x1_post_film;
+    if (_activation == activations::Activation::get_activation(std::string("Fasttanh")))
+      _neon_act = nam::neon::Act::Tanh;
+    else if (auto* leaky = dynamic_cast<activations::ActivationLeakyReLU*>(_activation.get()))
+    {
+      _neon_act = nam::neon::Act::Leaky;
+      _neon_slope = leaky->get_negative_slope();
+      if (!(_neon_slope >= 0.0f && _neon_slope <= 1.0f))
+        _neon_ok = false;
+    }
+    else
+      _neon_ok = false;
+#endif
   };
 
   /// \brief Resize all arrays to be able to process maxBufferSize frames
@@ -211,6 +229,10 @@ public:
   /// to avoid a redundant memcpy.
   /// \return Reference to the head output buffer
   Eigen::MatrixXf& GetOutputHead() { return _skip_head_copy ? this->_z : this->_output_head; }
+  /// mpc-vst-nam: where the next Process() may add its head output directly (bottleneck x frames, dense). After
+  /// Process(), HeadAdded() says whether it did; if not, the caller adds GetOutputHead() itself.
+  void SetHeadAccumulator(float* head) { _head_acc = head; }
+  bool HeadAdded() const { return _head_added; }
 
   /// \brief Get output to head (const version)
   /// \return Const reference to the head output buffer
@@ -248,6 +270,15 @@ private:
   const GatingMode _gating_mode;
   const int _bottleneck; // Internal channel count (not doubled when gated)
   bool _skip_head_copy = false; // When true, GetOutputHead() returns _z directly (no head1x1, no gating)
+  // mpc-vst-nam: the whole layer in two NEON passes (see ProcessNeon in model.cpp)
+  bool _neon_ok = false;
+#ifdef NAM_HAVE_NEON_GEMM
+  nam::neon::Act _neon_act = nam::neon::Act::None;
+  float _neon_slope = 0.0f;
+#endif
+  float* _head_acc = nullptr;
+  bool _head_added = false;
+  bool ProcessNeon(const Eigen::MatrixXf& input, const Eigen::MatrixXf& condition, const int num_frames);
 
   // Gating/blending activation objects
   std::unique_ptr<gating_activations::GatingActivation> _gating_activation;

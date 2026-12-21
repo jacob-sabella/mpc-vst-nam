@@ -1,5 +1,6 @@
 #pragma once
 
+#include "neon_gemm.h"
 #include <cassert>
 #include <cmath> // expf
 #include <iostream> // std::cerr (kept for potential debug use)
@@ -234,10 +235,14 @@ class ActivationFastTanh : public Activation
 public:
   void apply(float* data, long size) override
   {
+#ifdef NAM_HAVE_NEON_GEMM
+    nam::neon::fast_tanh(data, size); // mpc-vst-nam
+#else
     for (long pos = 0; pos < size; pos++)
     {
       data[pos] = fast_tanh(data[pos]);
     }
+#endif
   }
 };
 
@@ -263,6 +268,8 @@ public:
       data[pos] = leaky_relu(data[pos], negative_slope);
     }
   }
+
+  float get_negative_slope() const { return negative_slope; } // mpc-vst-nam: for the fused NEON layer
 
 private:
   float negative_slope = 0.01;

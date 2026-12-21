@@ -34,7 +34,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 
 int main(int argc, char **argv) {
     if (argc < 5) { fprintf(stderr, "usage: bench <so> <model_idx> <seconds> <block> [p=v ...]\n"); return 2; }
-    const double sr = 48000.0;
+    const double sr = 44100.0;   /* the MPC host runs at 44.1 kHz (Plugin SDK host contract) */
     if (getenv("BENCH_RT")) {   /* run like the host's audio thread so the worst-block number isn't scheduler noise */
         struct sched_param sp = {.sched_priority = 50};
         if (sched_setscheduler(0, SCHED_FIFO, &sp)) perror("sched_setscheduler");

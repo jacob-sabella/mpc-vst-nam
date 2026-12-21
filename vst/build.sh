@@ -20,7 +20,7 @@ mkdir -p vst/build
 
 CORE=src/NeuralAmpModelerCore
 INC="-Ivst -I$CORE -I$CORE/NAM -I$CORE/Dependencies/eigen -I$CORE/Dependencies/nlohmann"
-SRC="vst/nam_vst.cpp vst/t3k.cpp $CORE/NAM/*.cpp $CORE/NAM/wavenet/*.cpp"
+SRC="vst/nam_vst.cpp vst/t3k.cpp $CORE/NAM/*.cpp $CORE/NAM/wavenet/*.cpp $CORE/NAM/standard/a2/*.cpp"
 # NAM_USE_INLINE_GEMM: the core's hand-written small-matrix kernels -- Eigen's general GEMM setup
 # dominates at A2 channel counts (3/8), ~2x slower on this CPU.
 # NAM_SAMPLE_FLOAT: keep the NAM I/O path in float (armv7 NEON has no double SIMD).

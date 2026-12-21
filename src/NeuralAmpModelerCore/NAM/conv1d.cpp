@@ -1,3 +1,4 @@
+#include "neon_gemm.h"
 #include "conv1d.h"
 #include "compiler.h"
 #include <cassert>
@@ -148,10 +149,15 @@ void Conv1D::SetMaxBufferSize(const int maxBufferSize)
   _output.setZero();
 }
 
+void Conv1D::FillHistory(const Eigen::Ref<const Eigen::VectorXf>& sample)
+{
+  _input_buffer.FillWithSample(sample);
+}
+
 void Conv1D::PrewarmFromCache()
 {
   assert(HasCachedPrewarmState());
-  _input_buffer.FillWithSample(_cached_prewarm_state);
+  FillHistory(_cached_prewarm_state);
 }
 
 void Conv1D::CacheStateAsPrewarmed()
@@ -160,8 +166,43 @@ void Conv1D::CacheStateAsPrewarmed()
   _has_cached_prewarm_state = true;
 }
 
+#ifdef NAM_HAVE_NEON_GEMM
+int Conv1D::NeonTaps(const Eigen::MatrixXf& input, const int num_frames, nam::neon::Tap* taps, const int max_taps)
+{
+  const int K = (int)this->_weight.size();
+  if (this->_is_depthwise || !nam::neon::supports((int)get_out_channels()) || K < 1 || K > max_taps)
+    return 0;
+  _input_buffer.Write(input, num_frames);
+  for (int k = 0; k < K; k++)
+  {
+    auto block = _input_buffer.Read(num_frames, this->_dilation * (long)(K - 1 - k));
+    taps[k] = nam::neon::Tap{block.data(), (int)block.outerStride(), (int)get_in_channels(), this->_weight[k].data()};
+  }
+  return K;
+}
+#endif
+
 void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
 {
+#ifdef NAM_HAVE_NEON_GEMM
+  // mpc-vst-nam: 8/16-channel convolutions (A1) in one NEON pass over all taps, bias included.
+  {
+    nam::neon::Args a;
+    a.ntaps = NeonTaps(input, num_frames, a.taps, 10);
+    if (a.ntaps > 0)
+    {
+      a.O = (int)get_out_channels();
+      a.F = num_frames;
+      a.bias = NeonBias();
+      a.init = a.bias ? nam::neon::Init::Bias : nam::neon::Init::Zero;
+      a.out = _output.data();
+      nam::neon::run(a);
+      _input_buffer.Advance(num_frames);
+      return;
+    }
+  }
+#endif
+
   // Write input to ring buffer
   _input_buffer.Write(input, num_frames);
 

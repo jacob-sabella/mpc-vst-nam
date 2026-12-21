@@ -3,6 +3,7 @@
 #include <Eigen/Dense>
 #include <vector>
 #include "ring_buffer.h"
+#include "neon_gemm.h"
 
 namespace nam
 {
@@ -73,6 +74,15 @@ public:
   /// \return Reference to the output buffer
   Eigen::MatrixXf& GetOutput() { return _output; }
 
+#ifdef NAM_HAVE_NEON_GEMM
+  /// mpc-vst-nam: for a caller that fuses this convolution into its own NEON pass. Writes input into the ring buffer
+  /// and fills taps[0..K) (K returned), or returns 0 (and writes nothing) when the layout is not one the kernel takes.
+  /// After a nonzero return, run the pass, then call NeonAdvance(num_frames).
+  int NeonTaps(const Eigen::MatrixXf& input, const int num_frames, nam::neon::Tap* taps, const int max_taps);
+  void NeonAdvance(const int num_frames) { _input_buffer.Advance(num_frames); }
+  const float* NeonBias() const { return this->_bias.size() > 0 ? this->_bias.data() : nullptr; }
+#endif
+
   /// \brief Get the entire internal output buffer (const version)
   /// \return Const reference to the output buffer
   const Eigen::MatrixXf& GetOutput() const { return _output; }
@@ -116,6 +126,9 @@ public:
   /// \brief Check if bias is used
   /// \return true if bias is present, false otherwise
   bool has_bias() const { return this->_bias.size() > 0; };
+
+  /// \brief Fill the convolution history with one constant sample per input channel
+  void FillHistory(const Eigen::Ref<const Eigen::VectorXf>& sample);
 
   /// \brief Check whether a steady-state prewarm sample has been cached
   bool HasCachedPrewarmState() const { return _has_cached_prewarm_state; }

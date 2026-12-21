@@ -1,3 +1,4 @@
+#include "neon_gemm.h"
 #include <algorithm> // std::max_element
 #include <cmath> // pow, tanh, expf
 #include <cstring>
@@ -66,15 +67,20 @@ nam::DSP::DSP(const int in_channels, const int out_channels, const double expect
 
 void nam::DSP::prewarm()
 {
+  prewarm(nullptr);
+}
+
+void nam::DSP::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
   if (mMaxBufferSize == 0)
   {
     SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
   }
-  const int prewarmSamples = GetPrewarmSamples();
-  if (prewarmSamples == 0)
+  int samplesRemaining = std::max(GetPrewarmSamples(), 0);
+  if (samplesRemaining == 0 && constantOutput == nullptr)
     return;
 
-  const size_t bufferSize = std::max(mMaxBufferSize, 1);
+  const int bufferSize = samplesRemaining == 0 ? 1 : std::max(mMaxBufferSize, 1);
   // Allocate buffers for all channels
   std::vector<std::vector<NAM_SAMPLE>> inputBuffers(mInChannels);
   std::vector<std::vector<NAM_SAMPLE>> outputBuffers(mOutChannels);
@@ -83,7 +89,7 @@ void nam::DSP::prewarm()
 
   for (int ch = 0; ch < mInChannels; ch++)
   {
-    inputBuffers[ch].resize(bufferSize, (NAM_SAMPLE)0.0);
+    inputBuffers[ch].resize(bufferSize, constantInput == nullptr ? (NAM_SAMPLE)0.0 : constantInput[ch]);
     inputPtrs[ch] = inputBuffers[ch].data();
   }
   for (int ch = 0; ch < mOutChannels; ch++)
@@ -92,12 +98,15 @@ void nam::DSP::prewarm()
     outputPtrs[ch] = outputBuffers[ch].data();
   }
 
-  int samplesProcessed = 0;
-  while (samplesProcessed < prewarmSamples)
+  do
   {
     this->process(inputPtrs.data(), outputPtrs.data(), bufferSize);
-    samplesProcessed += bufferSize;
-  }
+    samplesRemaining -= bufferSize;
+  } while (samplesRemaining > 0);
+
+  if (constantOutput != nullptr)
+    for (int ch = 0; ch < mOutChannels; ch++)
+      constantOutput[ch] = outputBuffers[ch].back();
 }
 
 void nam::DSP::process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames)
@@ -446,6 +455,18 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
     // Each channel is scaled by its corresponding weight
     _output.leftCols(num_frames).noalias() = this->_depthwise_weight.asDiagonal() * input.leftCols(num_frames);
   }
+#ifdef NAM_HAVE_NEON_GEMM
+  // mpc-vst-nam: 8/16-channel 1x1 layers (A1's layer 1x1s and rechannels) on NEON, bias included.
+  else if (nam::neon::supports((int)get_out_channels()))
+  {
+    const float* in0 = input.data();
+    const float* w0 = this->_weight.data();
+    nam::neon::gemm((int)get_out_channels(), (int)get_in_channels(), num_frames, 1, &in0, (int)input.outerStride(),
+                    &w0, this->_do_bias ? nam::neon::Init::Bias : nam::neon::Init::Zero,
+                    this->_do_bias ? this->_bias.data() : nullptr, _output.data());
+    return;
+  }
+#endif
   else
   {
 #ifdef NAM_USE_INLINE_GEMM
