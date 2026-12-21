@@ -19,12 +19,12 @@ on:
 
 jobs:
   vst:
-    uses: open-mpc/mpc-vst-plugins/.github/workflows/vst-release.yml@f1528a35fbe19ba759957060af6801975977ceca
+    uses: open-mpc/mpc-vst-plugins/.github/workflows/vst-release.yml@02ea57fc5e06995765df1a79d27649556313f306
     permissions: { contents: write }
     with:
       tag: nam-vst-v${{ inputs.version }}
       version: ${{ inputs.version }}
-      tools_ref: f1528a35fbe19ba759957060af6801975977ceca
+      tools_ref: 02ea57fc5e06995765df1a79d27649556313f306
       vst_dir: vst
       # NAM_VERSION stamps the version into the plugin (scripts/version.py); the checkout has no tags to describe.
       # The skin is built in the MPC OS 2.x shape, which 3.x reads too (vst/gen_skin.sh).

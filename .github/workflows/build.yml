@@ -20,7 +20,7 @@ permissions:
 
 env:
   # Keep in step with release.yml.
-  MPC_VST_REF: f1528a35fbe19ba759957060af6801975977ceca
+  MPC_VST_REF: 02ea57fc5e06995765df1a79d27649556313f306
 
 jobs:
   armhf:
