@@ -76,7 +76,8 @@ public:
 
 #ifdef NAM_HAVE_NEON_GEMM
   /// mpc-vst-nam: for a caller that fuses this convolution into its own NEON pass. Writes input into the ring buffer
-  /// and fills taps[0..K) (K returned), or returns 0 (and writes nothing) when the layout is not one the kernel takes.
+  /// and fills taps[0..K) (K returned), or returns 0 (and writes nothing) for a depthwise convolution or more than
+  /// max_taps taps. The caller checks the channel counts.
   /// After a nonzero return, run the pass, then call NeonAdvance(num_frames).
   int NeonTaps(const Eigen::MatrixXf& input, const int num_frames, nam::neon::Tap* taps, const int max_taps);
   void NeonAdvance(const int num_frames) { _input_buffer.Advance(num_frames); }

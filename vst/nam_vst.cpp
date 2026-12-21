@@ -17,7 +17,7 @@
  * Models are discovered at load in the first existing of: $NAM_MODELS_DIR, <dir of this .so>/models.
  * Cab IRs use the same search order under NAM_CABS_DIR / <dir of this .so>/cabs, loading mono .wav files (16/24/32-bit PCM or float),
  * truncated to CAB_MAXTAPS samples (~93ms @44.1kHz), which covers the vast majority of real cab IR packs.
- * The convolution is zero-latency partitioned FFT (cab_conv.h): about 2% of a Key 37 core for a full-length IR,
+ * The convolution is zero-latency partitioned FFT (cab_conv.h): about 1.5% of a Key 37 core for a full-length IR,
  * where the direct form took about 14%.
  *
  * Pitch shift is a time-domain splicing shifter with correlation-chosen splice points (see
@@ -509,6 +509,18 @@ struct RevComb {
         pos++; if (pos >= (int)buf.size()) pos = 0;
         return out;
     }
+    /* acc[i] += the comb's output for in[i], over a block (state kept in registers across it) */
+    inline void process_block(const float *in, float *acc, int n, float feedback, float damp1, float damp2) {
+        float *b = buf.data(); const int size = (int)buf.size(); int p = pos; float f = filt;
+        for (int i = 0; i < n; i++) {
+            float out = b[p];
+            f = out * damp2 + f * damp1;
+            b[p] = in[i] + f * feedback;
+            if (++p >= size) p = 0;
+            acc[i] += out;
+        }
+        pos = p; filt = f;
+    }
 };
 struct RevAllpass {
     std::vector<float> buf; int pos = 0;
@@ -519,6 +531,16 @@ struct RevAllpass {
         buf[(size_t)pos] = in + bufout * feedback;
         pos++; if (pos >= (int)buf.size()) pos = 0;
         return out;
+    }
+    inline void process_block(float *x, int n, float feedback = 0.5f) {   /* in place over a block */
+        float *b = buf.data(); const int size = (int)buf.size(); int p = pos;
+        for (int i = 0; i < n; i++) {
+            float bufout = b[p], in = x[i];
+            x[i] = -in + bufout;
+            b[p] = in + bufout * feedback;
+            if (++p >= size) p = 0;
+        }
+        pos = p;
     }
 };
 struct Reverb {
@@ -531,15 +553,21 @@ struct Reverb {
         for (int i = 0; i < NCOMB; i++) combs[i].init(combTuning[i]);
         for (int i = 0; i < NALLPASS; i++) allpasses[i].init(apTuning[i]);
     }
+    /* Each comb and allpass runs over a whole chunk in turn rather than all twelve per sample, so each one's state
+     * stays in registers. The sums happen in the same order as sample by sample: the same output, give or take the
+     * rounding -ffast-math allows (about -138 dB on a Key 37). */
     void process(float *b, int32_t n, float size, float mix) {
         float feedback = 0.7f + size * 0.28f;
         float damp1 = 0.2f, damp2 = 1.f - damp1;
-        for (int32_t i = 0; i < n; i++) {
-            float in = b[i], out = 0.f;
-            for (int c = 0; c < NCOMB; c++) out += combs[c].process(in, feedback, damp1, damp2);
-            out *= (1.f / NCOMB);
-            for (int a = 0; a < NALLPASS; a++) out = allpasses[a].process(out, 0.5f);
-            b[i] = in * (1.f - mix) + out * mix;
+        float acc[256];
+        for (int32_t off = 0; off < n; off += 256) {
+            const int m = (int)std::min<int32_t>(256, n - off);
+            float *x = b + off;
+            for (int i = 0; i < m; i++) acc[i] = 0.f;
+            for (int c = 0; c < NCOMB; c++) combs[c].process_block(x, acc, m, feedback, damp1, damp2);
+            for (int i = 0; i < m; i++) acc[i] *= (1.f / NCOMB);
+            for (int a = 0; a < NALLPASS; a++) allpasses[a].process_block(acc, m, 0.5f);
+            for (int i = 0; i < m; i++) x[i] = x[i] * (1.f - mix) + acc[i] * mix;
         }
     }
 };
@@ -684,7 +712,7 @@ static void set_defaults(Nam *n) {
     n->p[P_DELAY_FB] = 30.f / DELAY_FB_MAX;
     n->p[P_DELAY_MIX] = 0.f;
     n->p[P_REVERB_MIX] = 0.f;
-    n->p[P_QUALITY] = 0.f;        /* Lite: ~15% of a Key 37 core vs ~35% for the full A2 submodel */
+    n->p[P_QUALITY] = 0.f;        /* Lite: ~10% of a Key 37 core vs ~34% for the full A2 submodel */
     /* trigger buttons start at 0 so the first tap (0 -> 1) registers as a flip */
     for (int t : {P_MODEL_PREV, P_MODEL_NEXT, P_CAB_PREV, P_CAB_NEXT, P_MODEL_PAGE_PREV, P_MODEL_PAGE_NEXT,
                   P_T3K_GEAR_PREV, P_T3K_GEAR_NEXT, P_T3K_MAKE_PREV, P_T3K_MAKE_NEXT,

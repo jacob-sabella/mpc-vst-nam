@@ -170,7 +170,7 @@ void Conv1D::CacheStateAsPrewarmed()
 int Conv1D::NeonTaps(const Eigen::MatrixXf& input, const int num_frames, nam::neon::Tap* taps, const int max_taps)
 {
   const int K = (int)this->_weight.size();
-  if (this->_is_depthwise || !nam::neon::supports((int)get_out_channels()) || K < 1 || K > max_taps)
+  if (this->_is_depthwise || K < 1 || K > max_taps)
     return 0;
   _input_buffer.Write(input, num_frames);
   for (int k = 0; k < K; k++)
@@ -185,10 +185,23 @@ int Conv1D::NeonTaps(const Eigen::MatrixXf& input, const int num_frames, nam::ne
 void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
 {
 #ifdef NAM_HAVE_NEON_GEMM
+  // mpc-vst-nam: one output channel from 1-4 inputs (A2's head) on NEON, bias included.
+  if (get_out_channels() == 1 && nam::neon::supports_out1((int)get_in_channels()))
+  {
+    nam::neon::Tap taps[16];
+    const int K = NeonTaps(input, num_frames, taps, 16);
+    if (K > 0) // the ring buffer's column stride is its channel count, as conv_out1 expects
+    {
+      const float* b = NeonBias();
+      nam::neon::conv_out1((int)get_in_channels(), num_frames, K, taps, b ? b[0] : 0.0f, _output.data());
+      _input_buffer.Advance(num_frames);
+      return;
+    }
+  }
   // mpc-vst-nam: 8/16-channel convolutions (A1) in one NEON pass over all taps, bias included.
   {
     nam::neon::Args a;
-    a.ntaps = NeonTaps(input, num_frames, a.taps, 10);
+    a.ntaps = nam::neon::supports((int)get_out_channels()) ? NeonTaps(input, num_frames, a.taps, 10) : 0;
     if (a.ntaps > 0)
     {
       a.O = (int)get_out_channels();

@@ -14,7 +14,8 @@
 // four frames. A dilated convolution's taps and the layer's input mixin are all taps of one pass, and the activation
 // and the head sum are applied to the accumulators before the single store, so a WaveNet layer writes its z once
 // instead of making separate passes for the mixin, the sum, the activation and the head. Only O = 8 and O = 16 are
-// handled (A1 standard and lite); callers keep their own code for anything else.
+// handled (A1 standard and lite, A2 Full); small_layer below covers whole layers of 2 to 4 channels (A2 Lite).
+// Callers keep their own code for anything else.
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
   #include <arm_neon.h>
   #define NAM_HAVE_NEON_GEMM 1
@@ -314,6 +315,246 @@ inline void gemm(const int O, const int I, const int F, const int ntaps, const f
   a.bias = bias;
   a.out = out;
   run(a);
+}
+
+// A whole WaveNet layer with 2 to 4 channels (A2 Lite and smaller), in one pass:
+//   z   = act(conv bias + sum over taps of W_t * in_t + mixin weights * condition)
+//   z is stored, head += z (when set), and out = in + layer-1x1 bias + L * z
+// With so few channels the lanes run over frames instead: vld2q/vld3q/vld4q load 4 frames of interleaved channels
+// straight into one vector per channel. Inputs, z, head and out all have column stride C; the condition is one
+// dense channel.
+struct SmallLayer
+{
+  int F = 0, ntaps = 0;
+  const float* tap_in[16]; // column 0 of each tap's input block
+  const float* tap_w[16]; // C x C weights, column-major
+  const float* conv_bias = nullptr; // C, or none
+  const float* mix_w = nullptr; // C x 1
+  const float* cond = nullptr;
+  Act act = Act::None;
+  float slope = 0.0f;
+  const float* in = nullptr; // the layer's input (residual)
+  const float* l1_w = nullptr; // C x C, column-major
+  const float* l1_b = nullptr; // C
+  float* z = nullptr;
+  float* head = nullptr;
+  float* out = nullptr;
+};
+
+namespace detail
+{
+template <int C>
+struct Frames4
+{
+  float32x4_t v[C];
+};
+
+template <int C>
+static inline Frames4<C> load4(const float* p)
+{
+  Frames4<C> r;
+  if constexpr (C == 1)
+    r.v[0] = vld1q_f32(p);
+  else if constexpr (C == 2)
+  {
+    const float32x4x2_t t = vld2q_f32(p);
+    r.v[0] = t.val[0];
+    r.v[1] = t.val[1];
+  }
+  else if constexpr (C == 3)
+  {
+    const float32x4x3_t t = vld3q_f32(p);
+    r.v[0] = t.val[0];
+    r.v[1] = t.val[1];
+    r.v[2] = t.val[2];
+  }
+  else
+  {
+    const float32x4x4_t t = vld4q_f32(p);
+    r.v[0] = t.val[0];
+    r.v[1] = t.val[1];
+    r.v[2] = t.val[2];
+    r.v[3] = t.val[3];
+  }
+  return r;
+}
+
+template <int C>
+static inline void store4(float* p, const Frames4<C>& r)
+{
+  if constexpr (C == 2)
+    vst2q_f32(p, (float32x4x2_t{{r.v[0], r.v[1]}}));
+  else if constexpr (C == 3)
+    vst3q_f32(p, (float32x4x3_t{{r.v[0], r.v[1], r.v[2]}}));
+  else
+    vst4q_f32(p, (float32x4x4_t{{r.v[0], r.v[1], r.v[2], r.v[3]}}));
+}
+
+static inline float act1(const Act act, const float slope, const float x)
+{
+  if (act == Act::Tanh)
+  {
+    const float ax = x < 0 ? -x : x, x2 = x * x;
+    const float ab = x + 0.814642734961073f * x * ax;
+    return (x * (2.45550750702956f + 2.45550750702956f * ax + (0.893229853513558f + 0.821226666969744f * ax) * x2))
+           / (2.44506634652299f + (2.44506634652299f + x2) * (ab < 0 ? -ab : ab));
+  }
+  if (act == Act::Leaky)
+    return x > 0.0f ? x : slope * x;
+  return x;
+}
+
+template <Act ACT>
+static inline float32x4_t act4(const float32x4_t v, const float slope)
+{
+  if (ACT == Act::Tanh)
+    return tanh4(v);
+  if (ACT == Act::Leaky)
+    return vmaxq_f32(v, vmulq_n_f32(v, slope));
+  return v;
+}
+
+// The rest of the layer for one group of 4 frames, given its pre-activation sums (mixin not yet added).
+template <int C, Act ACT>
+static inline void small_finish4(const SmallLayer& a, Frames4<C>& z, const int f)
+{
+  const float32x4_t cv = vld1q_f32(a.cond + f);
+  for (int o = 0; o < C; o++)
+    z.v[o] = act4<ACT>(vmlaq_n_f32(z.v[o], cv, a.mix_w[o]), a.slope);
+  store4<C>(a.z + f * C, z);
+  if (a.head)
+  {
+    Frames4<C> h = load4<C>(a.head + f * C);
+    for (int o = 0; o < C; o++)
+      h.v[o] = vaddq_f32(h.v[o], z.v[o]);
+    store4<C>(a.head + f * C, h);
+  }
+  Frames4<C> r = load4<C>(a.in + f * C);
+  for (int o = 0; o < C; o++)
+    r.v[o] = vaddq_f32(r.v[o], vdupq_n_f32(a.l1_b[o]));
+  for (int i = 0; i < C; i++)
+    for (int o = 0; o < C; o++)
+      r.v[o] = vmlaq_n_f32(r.v[o], z.v[i], a.l1_w[i * C + o]);
+  store4<C>(a.out + f * C, r);
+}
+
+template <int C, Act ACT>
+static void small_layer_t(const SmallLayer& a)
+{
+  int f = 0;
+  for (; f + 4 <= a.F; f += 4)
+  {
+    Frames4<C> z;
+    for (int o = 0; o < C; o++)
+      z.v[o] = vdupq_n_f32(a.conv_bias ? a.conv_bias[o] : 0.0f);
+    for (int t = 0; t < a.ntaps; t++)
+    {
+      const Frames4<C> x = load4<C>(a.tap_in[t] + f * C);
+      const float* w = a.tap_w[t];
+      for (int i = 0; i < C; i++)
+        for (int o = 0; o < C; o++)
+          z.v[o] = vmlaq_n_f32(z.v[o], x.v[i], w[i * C + o]);
+    }
+    small_finish4<C, ACT>(a, z, f);
+  }
+  for (; f < a.F; f++)
+  {
+    float z[C];
+    for (int o = 0; o < C; o++)
+      z[o] = a.conv_bias ? a.conv_bias[o] : 0.0f;
+    for (int t = 0; t < a.ntaps; t++)
+      for (int i = 0; i < C; i++)
+        for (int o = 0; o < C; o++)
+          z[o] += a.tap_w[t][i * C + o] * a.tap_in[t][f * C + i];
+    for (int o = 0; o < C; o++)
+    {
+      z[o] = act1(ACT, a.slope, z[o] + a.mix_w[o] * a.cond[f]);
+      a.z[f * C + o] = z[o];
+      if (a.head)
+        a.head[f * C + o] += z[o];
+    }
+    for (int o = 0; o < C; o++)
+    {
+      float r = a.in[f * C + o] + a.l1_b[o];
+      for (int i = 0; i < C; i++)
+        r += a.l1_w[i * C + o] * z[i];
+      a.out[f * C + o] = r;
+    }
+  }
+}
+
+template <int C>
+static void small_layer_c(const SmallLayer& a)
+{
+  switch (a.act)
+  {
+    case Act::None: small_layer_t<C, Act::None>(a); break;
+    case Act::Tanh: small_layer_t<C, Act::Tanh>(a); break;
+    case Act::Leaky: small_layer_t<C, Act::Leaky>(a); break;
+  }
+}
+} // namespace detail
+
+namespace detail
+{
+template <int C>
+static void conv_out1_t(const int F, const int ntaps, const Tap* taps, const float bias, float* out)
+{
+  int f = 0;
+  for (; f + 4 <= F; f += 4)
+  {
+    // four accumulators (taps t mod 4) so the sum isn't one long chain of dependent adds
+    float32x4_t acc[4] = {vdupq_n_f32(bias), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+    for (int t = 0; t < ntaps; t++)
+    {
+      const Frames4<C> x = load4<C>(taps[t].in + f * C);
+      for (int i = 0; i < C; i++)
+        acc[t & 3] = vmlaq_f32(acc[t & 3], x.v[i], vld1q_dup_f32(taps[t].w + i));
+    }
+    vst1q_f32(out + f, vaddq_f32(vaddq_f32(acc[0], acc[1]), vaddq_f32(acc[2], acc[3])));
+  }
+  for (; f < F; f++)
+  {
+    float y = bias;
+    for (int t = 0; t < ntaps; t++)
+      for (int i = 0; i < C; i++)
+        y += taps[t].w[i] * taps[t].in[f * C + i];
+    out[f] = y;
+  }
+}
+} // namespace detail
+
+// A convolution with one output channel and 1 to 4 input channels (A2's head), lanes over frames. Each tap's input
+// has column stride C; out is dense.
+inline bool supports_out1(const int C)
+{
+  return C >= 1 && C <= 4;
+}
+
+inline void conv_out1(const int C, const int F, const int ntaps, const Tap* taps, const float bias, float* out)
+{
+  switch (C)
+  {
+    case 1: detail::conv_out1_t<1>(F, ntaps, taps, bias, out); break;
+    case 2: detail::conv_out1_t<2>(F, ntaps, taps, bias, out); break;
+    case 3: detail::conv_out1_t<3>(F, ntaps, taps, bias, out); break;
+    default: detail::conv_out1_t<4>(F, ntaps, taps, bias, out); break;
+  }
+}
+
+inline bool supports_small(const int C)
+{
+  return C >= 2 && C <= 4;
+}
+
+inline void small_layer(const int C, const SmallLayer& a)
+{
+  if (C == 2)
+    detail::small_layer_c<2>(a);
+  else if (C == 3)
+    detail::small_layer_c<3>(a);
+  else
+    detail::small_layer_c<4>(a);
 }
 
 // In-place fast tanh (activations.h fast_tanh), four vectors per step so the long dependency chain of each overlaps

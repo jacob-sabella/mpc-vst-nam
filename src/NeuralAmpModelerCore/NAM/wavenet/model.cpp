@@ -194,6 +194,42 @@ bool nam::wavenet::detail::Layer::ProcessNeon(const Eigen::MatrixXf& input, cons
   const int O = (int)this->_bottleneck;
   const int C = (int)input.rows();
   nam::neon::Tap mix, l1;
+  if (O == C && nam::neon::supports_small(C))
+  {
+    // 2 to 4 channels (A2 Lite): the whole layer in one pass, lanes over frames
+    if (this->_z.rows() != C || this->_output_next_layer.rows() != C || input.outerStride() != C
+        || !this->_layer1x1->NeonBias() || this->_layer1x1->get_out_channels() != C
+        || this->_input_mixin.get_out_channels() != C || !this->_input_mixin.NeonTap(condition, mix) || mix.I != 1
+        || mix.ldi != 1 || !this->_layer1x1->NeonTap(this->_z, l1) || l1.I != C || this->_conv.get_in_channels() != C
+        || this->_conv.get_out_channels() != C)
+      return false;
+    nam::neon::Tap taps[16];
+    nam::neon::SmallLayer s;
+    s.ntaps = this->_conv.NeonTaps(input, num_frames, taps, 16);
+    if (s.ntaps == 0)
+      return false;
+    for (int t = 0; t < s.ntaps; t++)
+    {
+      s.tap_in[t] = taps[t].in;
+      s.tap_w[t] = taps[t].w;
+    }
+    s.F = num_frames;
+    s.conv_bias = this->_conv.NeonBias();
+    s.mix_w = mix.w;
+    s.cond = condition.data();
+    s.act = this->_neon_act;
+    s.slope = this->_neon_slope;
+    s.in = input.data();
+    s.l1_w = l1.w;
+    s.l1_b = this->_layer1x1->NeonBias();
+    s.z = this->_z.data();
+    s.head = this->_head_acc;
+    s.out = this->_output_next_layer.data();
+    nam::neon::small_layer(C, s);
+    this->_conv.NeonAdvance(num_frames);
+    _head_added = this->_head_acc != nullptr;
+    return true;
+  }
   if (!nam::neon::supports(O) || !nam::neon::supports(C) || this->_z.rows() != O
       || this->_output_next_layer.rows() != C || input.outerStride() != C || !this->_layer1x1->NeonBias()
       || this->_layer1x1->get_out_channels() != C || this->_input_mixin.get_out_channels() != O

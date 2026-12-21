@@ -25,9 +25,13 @@ core with upstream's code, so it crackled on Gen1 MPCs.
   layer 1x1; fast tanh or leaky ReLU) runs as two NEON passes instead of seven: convolution taps, input mixin, bias,
   activation and the head sum in one, layer 1x1, bias and residual in the other.
 - `NAM/activations.h`: `ActivationFastTanh` uses the vectorized tanh; `ActivationLeakyReLU` gets a slope getter.
+- `NAM/neon_gemm.h` also has two kernels for A2's small shapes, with frames in the NEON lanes: `small_layer`, a whole
+  layer with 2 to 4 channels in one pass (taps, mixin, bias, activation, head sum, layer 1x1 and residual), and
+  `conv_out1`, a convolution with one output channel (A2's head). On a Key 37 they take A2 Lite from about 15% of a
+  core to about 10% in the plugin.
 
 Everything else, including x86 builds and any layer shape the kernel doesn't take, runs upstream's code. Output
-matches upstream's on the bench models to -82 dB (A1 feather) or better.
+matches upstream's on the bench models to -82 dB (A1 feather) or better, and on 31 device captures to -83 dB or better.
 
 To update: copy the same paths from a newer NeuralAmpModelerCore checkout (with submodules), rebuild,
 carry the patch over (`git diff` on the files above), and re-run the CPU bench from the README before shipping.

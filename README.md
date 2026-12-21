@@ -287,22 +287,26 @@ blocks) with `vst/build/bench`, as % of one core:
 
 | Capture | avg | worst block | before the NEON kernels |
 |---|---|---|---|
-| A2 slimmable, **Lite** (default) | 15% | 18% | same |
-| A2 slimmable, Full | 35% | 43% | 59% |
-| A1 standard WaveNet | 39% | 44% | 102% |
+| A2 slimmable, **Lite** (default) | 10% | 12% | 15% |
+| A2 slimmable, Full | 34% | 48% | 59% |
+| A1 standard WaveNet | 37% | 55% | 102% |
 | A1 lite | 16% | 18% | 25% |
-| A1 feather | 8% | 11% | 9% |
-| LSTM | 4% | 10% | same |
+| A1 feather | 8% | 9% | 9% |
+| LSTM | 4% | 9% | same |
 
-The cab IR adds about 2–3% of a core when it's on (a full 4096-sample IR; it
-was about 14% before the switch to FFT convolution), and the pitch shifter about 1%.
+Worst-block figures move by several points from run to run on the device.
+
+The cab IR adds about 1.5–2% of a core when it's on (a full 4096-sample IR; it
+was about 14% before the switch to FFT convolution), the pitch shifter about 1%
+and the reverb under 0.5%. A2 Lite with the cab, pitch, delay and reverb all on
+averages about 13%.
 
 Standard A1 and full-size A2 fit because of a NEON patch to the vendored core
 ([src/VENDORED.md](src/VENDORED.md)): a hand-scheduled 8x4 multiply-accumulate
 kernel for 8- and 16-channel layers, with each WaveNet layer fused into two
-passes. Captures it doesn't cover (A2 Lite's 3 channels, LSTM) run the core's
-own `-DNAM_USE_INLINE_GEMM` kernels, which beat Eigen's general GEMM at these
-sizes. If a capture still averages more than 70% of the block on some device,
+passes, a one-pass kernel for A2 Lite's 3-channel layers, and one for A2's
+single-output head. LSTM captures run the core's own `-DNAM_USE_INLINE_GEMM`
+kernels, which beat Eigen's general GEMM at these sizes. If a capture still averages more than 70% of the block on some device,
 the plugin bypasses it (dry signal) and says so on screen rather than
 crackling. To measure on the device:
 
