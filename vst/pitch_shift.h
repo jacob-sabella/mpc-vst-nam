@@ -8,6 +8,15 @@
  * splices, and during a splice the two readers sit a whole number of waveform periods apart, so
  * they add in phase.
  *
+ * Shifting down, the reader falls further behind the input between splices (up to ~20 ms), which would make pick
+ * attacks late and soft. So a pick attack (fast envelope well above the slow one) starts a new reader just before
+ * the attack and fades it in over 1 ms on top of whatever is playing, a splice included, which the attack itself
+ * masks. It then becomes the reader. Attacks come out within ~1 ms (the idea Ben's Polyphonic Pitch Shifter, MIT,
+ * calls the attack bridge).
+ *
+ * The plugin runs it on the DI, before the amp model, like a pitch pedal in front of an amp: detuning an already
+ * distorted signal sounds far further from a downtuned guitar.
+ *
  * Mono, in place. Header-only so vst/pitch_test.cpp can exercise it natively. */
 #pragma once
 #include <algorithm>
@@ -20,12 +29,16 @@ struct PitchShift {
     static constexpr double GUARD = 3.0;   /* min reader delay: the 4-point read touches i+2 */
 
     std::vector<float> buf = std::vector<float>(BUF, 0.f);
-    std::vector<float> fade, dec, score;
+    std::vector<float> fade, fadeAtk, dec, score;
     double sr = 0;
     int xf = 0, jbase = 0, search = 0, corrLen = 0;
     uint32_t w = 0;                  /* write counter; buffer index is w & MASK */
     double delay = 0, oldDelay = 0;  /* reader delays behind w; oldDelay is the reader fading out */
     int xfPos = -1;                  /* position in the splice crossfade, -1 = no splice running */
+    int xfa = 0, atkPos = -1;        /* attack fade length, and position in it (-1 = none running) */
+    double atkDelay = 0, preroll = 0;   /* the attack reader's delay; how far before detection it starts */
+    int holdoff = 0, atkHold = 0;
+    float envF = 0, envS = 0, aF = 0, rF = 0, kS = 0;   /* attack detector: fast peak and slow envelopes */
 
     void configure(double rate) {
         sr = rate;
@@ -35,6 +48,14 @@ struct PitchShift {
         corrLen = 2 * (int)std::lround(0.004 * sr);      /* even: correlated at half rate */
         fade.resize((size_t)xf);
         for (int k = 0; k < xf; k++) fade[(size_t)k] = 0.5f - 0.5f * std::cos(3.14159265f * (k + 0.5f) / xf);
+        xfa = std::max(8, (int)std::lround(0.001 * sr));
+        fadeAtk.resize((size_t)xfa);
+        for (int k = 0; k < xfa; k++) fadeAtk[(size_t)k] = 0.5f - 0.5f * std::cos(3.14159265f * (k + 0.5f) / xfa);
+        aF = 1.f - std::exp(-1.f / (0.0003f * (float)sr));
+        rF = 1.f - std::exp(-1.f / (0.010f * (float)sr));
+        kS = 1.f - std::exp(-1.f / (0.040f * (float)sr));
+        atkHold = (int)std::lround(0.05 * sr);
+        preroll = 0.0005 * sr;
         int maxJ = std::max(jbase, 3 * xf + 2) + search + 2;   /* ratio is at most 4 (+24 st) */
         dec.assign((size_t)((corrLen + maxJ) / 2 + 8), 0.f);
         score.assign((size_t)(search / 2 + 4), 0.f);
@@ -46,6 +67,9 @@ struct PitchShift {
         w = 0;
         delay = jbase;
         xfPos = -1;
+        envF = envS = 0;
+        holdoff = 0;
+        atkPos = -1;
     }
 
     /* 4-point Hermite read at `d` samples behind the write head. */
@@ -137,7 +161,16 @@ struct PitchShift {
         const double highT = GUARD + jmin + search;
         for (int32_t i = 0; i < n; i++) {
             buf[w & MASK] = b[i];
-            if (xfPos < 0) {
+            /* pick attack: the fast envelope jumps well above the slow one */
+            const float ax = std::fabs(b[i]);
+            envF += (ax > envF ? aF : rF) * (ax - envF);
+            envS += kS * (ax - envS);
+            if (holdoff > 0) holdoff--;
+            else if (envF > 1e-3f && envF > 3.f * envS) {
+                holdoff = atkHold;
+                if (ratio < 1.0 && atkPos < 0 && delay > GUARD + preroll + xfa) { atkDelay = GUARD + preroll; atkPos = 0; }
+            }
+            if (xfPos < 0 && atkPos < 0) {
                 if (ratio > 1.0 && delay <= lowT) {
                     int J = pickJump(+1, jmin, jmin + search);
                     oldDelay = delay; delay += J; xfPos = 0;
@@ -152,6 +185,12 @@ struct PitchShift {
                 y = g * y + (1.f - g) * read(oldDelay);
                 oldDelay += drift;
                 if (++xfPos >= xf) xfPos = -1;
+            }
+            if (atkPos >= 0) {   /* the attack reader fades in over everything else, then takes over */
+                float g = fadeAtk[(size_t)atkPos];
+                y = g * read(atkDelay) + (1.f - g) * y;
+                atkDelay += drift;
+                if (++atkPos >= xfa) { delay = atkDelay - drift; xfPos = -1; atkPos = -1; }
             }
             delay += drift;
             b[i] = b[i] * (1.f - mix) + y * mix;

@@ -20,8 +20,9 @@
  * The convolution is zero-latency partitioned FFT (cab_conv.h): about 1.5% of a Key 37 core for a full-length IR,
  * where the direct form took about 14%.
  *
- * Pitch shift is a time-domain splicing shifter with correlation-chosen splice points (see
- * pitch_shift.h): no FFT, so it stays cheap and low-latency (~2-11ms) for playing through live.
+ * Pitch shift is a time-domain splicing shifter with correlation-chosen splice points (see pitch_shift.h): no FFT,
+ * so it stays cheap and low-latency for playing through live, and pick attacks come out within a few ms. It runs on
+ * the DI, ahead of the gate and the amp model.
  *
  * The selected model and cab IR are saved by NAME (survives directory reordering/reinstalls); every
  * other parameter is saved by index as plain text key=value lines in the VST2 chunk (effFlagsProgramChunks
@@ -1399,6 +1400,17 @@ static void processReplacing(AEffect *e, float **in, float **out, int32_t count)
     for (int32_t i = 0; i < count; i++) { mbuf[i] = 0.5f * (l[i] + r[i]) * ig; ipk = std::max(ipk, std::fabs(mbuf[i])); }
     if (ipk > n->in_peak.load(std::memory_order_relaxed)) n->in_peak.store(ipk, std::memory_order_relaxed);
 
+    /* Pitch shift on the DI, before the gate and the amp, like a pitch pedal in front of an amp: a downtuned guitar
+     * into the amp sounds like one, where detuning the amp's distorted output doesn't. */
+    bool pitch_on = n->p[P_PITCH_ON] >= 0.5f;
+    if (pitch_on) {
+        if (!n->pitch_was_on) n->pitch.reset();   /* don't replay audio left from when it was last on */
+        n->pitch.process(mbuf, count, n->sr,
+                          mapRange(pitch_snap(n->p[P_PITCH_SEMI]), PITCH_MIN_ST, PITCH_MAX_ST),
+                          mapRange(n->p[P_PITCH_MIX], 0.f, 100.f) * 0.01f);
+    }
+    n->pitch_was_on = pitch_on;
+
     n->gate.process(mbuf, count, n->sr,
                      mapRange(n->p[P_GATE_THRESH], GATE_MIN_DB, GATE_MAX_DB),
                      mapRange(n->p[P_GATE_RELEASE], GATE_REL_MIN, GATE_REL_MAX));
@@ -1434,15 +1446,6 @@ static void processReplacing(AEffect *e, float **in, float **out, int32_t count)
     n->tone.process(mbuf, count);
 
     if (n->p[P_CAB_ON] >= 0.5f) n->cab.process(mbuf, count);
-
-    bool pitch_on = n->p[P_PITCH_ON] >= 0.5f;
-    if (pitch_on) {
-        if (!n->pitch_was_on) n->pitch.reset();   /* don't replay audio left from when it was last on */
-        n->pitch.process(mbuf, count, n->sr,
-                          mapRange(pitch_snap(n->p[P_PITCH_SEMI]), PITCH_MIN_ST, PITCH_MAX_ST),
-                          mapRange(n->p[P_PITCH_MIX], 0.f, 100.f) * 0.01f);
-    }
-    n->pitch_was_on = pitch_on;
 
     if (n->p[P_DELAY_MIX] > 0.0005f)
         n->delay.process(mbuf, count, n->sr,

@@ -46,8 +46,8 @@ separate GUI process: Tone3000 sign-in is a code you enter at tone3000.com/activ
   Lite size by default (`QUALITY` on the AMP tab), which is what makes a
   WaveNet fit on a Cortex-A17 next to MPC. See [CPU](#cpu).
 - **Signal path** (mono inside, since one capture is one mono amp): stereo in → mono sum →
-  input gain → noise gate → NAM model → tone stack (bass/mid/treble) → cab IR →
-  pitch shift → delay → reverb → output gain → both outputs.
+  input gain → pitch shift → noise gate → NAM model → tone stack (bass/mid/treble) →
+  cab IR → delay → reverb → output gain → both outputs.
 - **BROWSE**: every `.nam` under the models folder, with packs shown as
   folders (`+ Pack (N)`). ALL / FAVORITES / RECENT filters, FAVORITE and a
   two-tap DELETE. Delete moves the file to `models-removed/` rather than
@@ -68,10 +68,13 @@ separate GUI process: Tone3000 sign-in is a code you enter at tone3000.com/activ
   SORT, ARCH, GEAR and MAKE sit on the four Q-Links. The favorites sort
   ignores the filters, since the API doesn't filter that list.
 - **PITCH**: a single-reader pitch shifter (±24 semitones, in whole
-  semitones: one Q-Link tick or data wheel click is one semitone) that re-splices
-  only when it has to, choosing each splice point by cross-correlation so
-  the crossfade stays in phase. Unlike a two-tap shifter it doesn't comb
-  filter, so small shifts don't sound metallic. See `vst/pitch_shift.h`.
+  semitones: one Q-Link tick or data wheel click is one semitone) for drop
+  tunings and octaves. It sits in front of the amp model, like a pitch pedal
+  in front of an amp, so a riff shifted down sounds like a downtuned guitar
+  rather than a detuned recording. It re-splices only when it has to,
+  choosing each splice point by cross-correlation so the crossfade stays in
+  phase, and on a pick attack it jumps to the newest input so the attack
+  isn't late (within about 3 ms). See `vst/pitch_shift.h`.
 - **Skin**: a native MPC screen skin (`TUI.json` + Q-Links) built from
   `vst/layout.conf` with [mpc-vst-plugins](https://github.com/open-mpc/mpc-vst-plugins)'
   `gen_vst.py`, then `vst/skin_post.py` for the synthwave knob strips.

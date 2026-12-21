@@ -2,7 +2,9 @@
  *   g++ -O2 -std=c++17 -Ivst vst/pitch_test.cpp -o vst/build/pitch_test && vst/build/pitch_test
  * Per shift and signal: output pitch (zero-crossing estimate, sine only), amplitude wobble
  * (max/min of 20ms RMS frames on a steady tone -- comb filtering and splice cancellation show up
- * here; ideal is 0 dB), and the worst sample-to-sample jump relative to a clean sine's (clicks). */
+ * here; ideal is 0 dB), and the worst sample-to-sample jump relative to a clean sine's (clicks).
+ * Then picked notes (decaying saws every 210 ms, eighths at 140 bpm), shifted down: how late each attack comes out,
+ * as the 50%-of-peak point of its envelope against the input's. Exits 1 if one is more than 4 ms late. */
 #include "pitch_shift.h"
 #include <cstdio>
 #include <functional>
@@ -94,4 +96,42 @@ int main() {
         printf("%+6.1f  | 2tap %7.1fHz %5.1fdB clk%4.1f | splice %7.1fHz %5.1fdB clk%4.1f | saw %5.1fdB -> %4.1fdB  %4.1fms  (want %.1fHz)\n",
                st, so.freq, so.wobbleDb, so.click, sn.freq, sn.wobbleDb, sn.click, wo.wobbleDb, wn.wobbleDb, lat, fOut);
     }
+
+    const long gap = (long)(0.21 * SR);
+    auto picks = [&](long n) {   /* a decaying 82 Hz saw (low E) every 210 ms */
+        long k = n % gap;
+        double s = 0;
+        for (int h = 1; h <= 20; h++) s += std::sin(2 * M_PI * 82.4 * h * k / SR) / h;
+        return (float)(0.3 * s * std::exp(-k / (0.05 * SR)));
+    };
+    auto envAt = [](const std::vector<float> &y, long a, long b) {   /* 1 ms mean |y| at each sample of [a, b) */
+        std::vector<double> e((size_t)(b - a));
+        const int k = (int)(0.001 * SR);
+        for (long i = a; i < b; i++) {
+            double s = 0;
+            for (long j = i - k / 2; j < i + k / 2; j++) s += std::fabs(y[(size_t)std::max(0L, j)]);
+            e[(size_t)(i - a)] = s / k;
+        }
+        return e;
+    };
+    int fails = 0;
+    for (float st : {-2.f, -5.f, -12.f, -24.f}) {
+        PitchShift p;
+        std::vector<float> in = run(p, picks, 0.f);   /* run() also gives the unshifted input */
+        for (long i = 0; i < (long)in.size(); i++) in[(size_t)i] = picks(i);
+        PitchShift q;
+        std::vector<float> out = run(q, picks, st);
+        double worst = 0;
+        for (long on = 2 * gap; on + gap < (long)out.size(); on += gap) {
+            auto ei = envAt(in, on, on + gap / 2), eo = envAt(out, on, on + gap / 2);
+            double pi = *std::max_element(ei.begin(), ei.end()), po = *std::max_element(eo.begin(), eo.end());
+            size_t ti = 0, to = 0;
+            while (ti < ei.size() && ei[ti] < 0.5 * pi) ti++;
+            while (to < eo.size() && eo[to] < 0.5 * po) to++;
+            worst = std::max(worst, 1000.0 * ((double)to - (double)ti) / SR);
+        }
+        printf("picked notes %+5.1f st: latest attack %.1f ms%s\n", st, worst, worst > 4.0 ? "  FAIL" : "");
+        fails += worst > 4.0;
+    }
+    return fails ? 1 : 0;
 }
