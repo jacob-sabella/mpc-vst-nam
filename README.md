@@ -25,7 +25,7 @@ straight onto the device, all on the MPC screen with its own skin and
 Q-Links.
 
 Loaded by MPC's own built-in plugin host. There's no companion app and no
-separate GUI process: the Tone3000 sign-in page is served by the plugin itself.
+separate GUI process: Tone3000 sign-in is a code you enter at tone3000.com/activate.
 
 ## Screenshots
 
@@ -91,7 +91,9 @@ separate GUI process: the Tone3000 sign-in page is served by the plugin itself.
   background work changes something on screen (a rescan, a download, a
   status line), the plugin calls `audioMasterUpdateDisplay`.
 - `vst/t3k.cpp` is the Tone3000 client: one process-wide worker thread
-  plus a tiny HTTP server on port **8090** for the OAuth PKCE sign-in.
+  plus a tiny HTTP server on port **8090** that shows the sign-in code.
+  Sign-in is OAuth device authorization (RFC 8628), so nothing has to
+  reach the MPC over the LAN for it to work.
   libcurl is `dlopen`'d from the device, so the plugin still loads, and
   only the TONE3000 tab is affected, on a system without it. Nothing
   touches the audio thread.
@@ -269,28 +271,39 @@ the SDK zip. Both replace only the binary, skin and `plugin.json` and never touc
 ## Tone3000 sign-in
 
 Open the TONE3000 tab. While signed out, it shows
-`Sign in on your phone: http://<device-ip>:8090`. Open that address on
-a phone on the same network and sign in. The tab flips to "Signed in" by
-itself. Tokens are kept in `/storage/nam-tone3000/tokens.json` and
+`Sign in: tone3000.com/activate  code XXXX-XXXX`. Go to
+[tone3000.com/activate](https://www.tone3000.com/activate) on any phone or
+computer, enter the code and approve it. The tab flips to "Signed in" by
+itself. A code lasts 10 minutes and is renewed twice; after that, change
+SORT to get a new one. `http://<device-ip>:8090` shows the same code with a
+one-tap link, if your browser lets you open a plain-http address. Tokens are kept in `/storage/nam-tone3000/tokens.json` and
 refreshed automatically. Only a rejected refresh signs you out; a
 network outage doesn't.
 
 ## CPU
 
-Measured on an MPC Key 37 (2× Cortex-A17 @ 1.6 GHz, 44.1 kHz / 128-sample
+Measured on an MPC Key 37 (Cortex-A17 @ 1.6 GHz, 44.1 kHz / 128-sample
 blocks) with `vst/build/bench`, as % of one core:
 
-| Capture | avg | worst block |
-|---|---|---|
-| A2 slimmable, **Lite** (default) | 13% | 17% |
-| A2 slimmable, Full | ~85% | — |
-| A1 standard WaveNet | 100–200% | — |
+| Capture | avg | worst block | before the NEON kernels |
+|---|---|---|---|
+| A2 slimmable, **Lite** (default) | 15% | 18% | same |
+| A2 slimmable, Full | 35% | 43% | 59% |
+| A1 standard WaveNet | 39% | 44% | 102% |
+| A1 lite | 16% | 18% | 25% |
+| A1 feather | 8% | 11% | 9% |
+| LSTM | 4% | 10% | same |
 
 The pitch shifter adds about 1% of a core when it's on.
 
-The big wins are Lite plus `-DNAM_USE_INLINE_GEMM`: at these channel
-counts Eigen's general GEMM setup costs more than the maths. Full quality
-and A1 captures don't fit alongside MPC. To measure on the device:
+Standard A1 and full-size A2 fit because of a NEON patch to the vendored core
+([src/VENDORED.md](src/VENDORED.md)): a hand-scheduled 8x4 multiply-accumulate
+kernel for 8- and 16-channel layers, with each WaveNet layer fused into two
+passes. Captures it doesn't cover (A2 Lite's 3 channels, LSTM) run the core's
+own `-DNAM_USE_INLINE_GEMM` kernels, which beat Eigen's general GEMM at these
+sizes. If a capture still averages more than 70% of the block on some device,
+the plugin bypasses it (dry signal) and says so on screen rather than
+crackling. To measure on the device:
 
 ```sh
 scp vst/build/bench vst/build/nam_vst.so root@<device-ip>:/tmp/

@@ -105,6 +105,10 @@ enum { audioMasterUpdateDisplay = 42 };
 #endif
 #define PLUG_UID     0x4E416D31 /* 'NAm1' -- keep fixed across versions; projects find the plugin by uid */
 #define MAXBLOCK     4096
+/* Overload guard (see Nam::overloaded): the model's smoothed share of the block period that bypasses it. MPC's own
+ * engine and the rest of this plugin need the remainder of the core. */
+#define OVERLOAD_LIMIT 0.70f
+#define OVERLOAD_SKIP  8
 #define CAB_MAXTAPS  4096
 
 enum {
@@ -584,6 +588,15 @@ struct Nam {
     std::atomic<float> held_model{-1.f};
     std::atomic<unsigned> blocks{0}, held_block{0};
     double dsp_sr = 0;   /* the rate the loaded model was Reset at (load_index), under lib_mtx */
+    /* Overload guard. A model that needs more CPU than the block period gives (a standard A1 capture on a Gen1 MPC is
+     * ~95% of a core on average, 140% at worst) doesn't play: the host falls behind and the output turns to crackle and
+     * static. The audio thread times the model's own CPU per block; once the smoothed share of the block period
+     * passes OVERLOAD_LIMIT, the model is bypassed (dry) until another one is loaded, and BROWSE says why. */
+    float load_avg = 0.f;                  /* audio thread only: smoothed model CPU / block period */
+    int load_blocks = 0;                   /* audio thread only: blocks timed since the model came in */
+    std::atomic<bool> overloaded{false};
+    std::atomic<bool> load_reset{false};   /* set by apply_quality: start the guard over at the next block */
+    bool overload_shown = false;           /* poll thread: the message for this overload is up */
 #ifdef NAM_SAMPLE_PAGE
     sdc_page page;
     float in_show = 0.f, out_show = 0.f;   /* the page's falling meters, dBFS-mapped 0..1 */
@@ -663,6 +676,8 @@ static void load_index(Nam *n, int idx) {
     std::lock_guard<std::mutex> lk(n->dsp_mtx);
     n->dsp = std::move(fresh);
     n->model_idx = idx;
+    n->load_avg = 0.f; n->load_blocks = 0;   /* the audio thread can't be in the model: we hold dsp_mtx */
+    n->overloaded.store(false);
 }
 
 static void set_defaults(Nam *n) {
@@ -677,7 +692,7 @@ static void set_defaults(Nam *n) {
     n->p[P_DELAY_FB] = 30.f / DELAY_FB_MAX;
     n->p[P_DELAY_MIX] = 0.f;
     n->p[P_REVERB_MIX] = 0.f;
-    n->p[P_QUALITY] = 0.f;        /* Lite: the full A2 submodel alone is ~90% of a core here */
+    n->p[P_QUALITY] = 0.f;        /* Lite: ~15% of a Key 37 core vs ~35% for the full A2 submodel */
     /* trigger buttons start at 0 so the first tap (0 -> 1) registers as a flip */
     for (int t : {P_MODEL_PREV, P_MODEL_NEXT, P_CAB_PREV, P_CAB_NEXT, P_MODEL_PAGE_PREV, P_MODEL_PAGE_NEXT,
                   P_T3K_GEAR_PREV, P_T3K_GEAR_NEXT, P_T3K_MAKE_PREV, P_T3K_MAKE_NEXT,
@@ -688,8 +703,12 @@ static void set_defaults(Nam *n) {
 /* Switch the live model between its lite/full submodel. SetSlimmableSize is thread-safe and resets
  * the incoming submodel before publishing it, so the audio thread never sees a half-ready model. */
 static void apply_quality(Nam *n) {
-    if (auto *slim = dynamic_cast<nam::SlimmableModel *>(n->dsp.get()))
+    if (auto *slim = dynamic_cast<nam::SlimmableModel *>(n->dsp.get())) {
         slim->SetSlimmableSize(n->p[P_QUALITY] >= 0.5f ? 1.0 : 0.0);
+        /* A lighter submodel gets another chance. This can run on the audio thread (a screen or knob change, per Akai's
+         * host contract), so no lock: the audio thread clears the guard itself at its next block. */
+        n->load_reset.store(true);
+    }
 }
 
 static int browse_pages(const Nam *n) {
@@ -918,7 +937,12 @@ static void delete_current(Nam *n) {
 static void t3k_eval_status(Nam *n) {
     const t3k::Status &st = n->t3k_st;
     std::string text;
-    if (!st.signed_in) text = "Sign in on your phone: " + st.login_url;
+    if (!st.signed_in) {
+        if (!st.user_code.empty()) text = "Sign in: tone3000.com/activate  code " + st.user_code;
+        else if (st.signin_note == "code expired") text = "Sign-in code expired - change SORT for a new one";
+        else if (!st.signin_note.empty()) text = "Sign-in: " + st.signin_note;
+        else text = "Getting a sign-in code...";
+    }
     else if (st.seq != n->t3k_seq)   /* still queued behind another request (e.g. a pack download) */
         text = n->t3k_last_was_download ? "Waiting to download..." : "Searching...";
     else if (st.state == "searching") text = "Searching...";
@@ -1044,6 +1068,13 @@ static void poll_start(Nam *n) {
             bool redraw = false;
             if (n->t3k_active.load() && t3k_poll_once(n)) redraw = true;
             if (tick % 10 == 0 && lib_poll_once(n)) redraw = true;
+            if (n->overloaded.load() != n->overload_shown) {   /* the guard tripped, or a new model cleared it */
+                std::lock_guard<std::recursive_mutex> lk(n->lib_mtx);
+                n->overload_shown = n->overloaded.load();
+                if (n->overload_shown) n->browse_msg = "Too heavy for this MPC, bypassed - try a Lite, Feather or A2 capture";
+                else if (n->browse_msg.rfind("Too heavy", 0) == 0) n->browse_msg.clear();
+                redraw = true;
+            }
             if (redraw) ask_redraw(n);
             /* 100 ms to the next tick, serving a held Model set (setParameter) as soon as one comes */
             auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
@@ -1354,7 +1385,10 @@ static void processReplacing(AEffect *e, float **in, float **out, int32_t count)
 
     {
         std::unique_lock<std::mutex> lk(n->dsp_mtx, std::try_to_lock);
-        if (lk.owns_lock() && n->dsp) {
+        if (n->load_reset.exchange(false)) { n->load_avg = 0.f; n->load_blocks = 0; n->overloaded.store(false); }
+        if (lk.owns_lock() && n->dsp && !n->overloaded.load(std::memory_order_relaxed)) {
+            timespec t0, t1;
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);   /* CPU time, so being preempted by MPC doesn't count */
             int32_t off = 0;
             while (off < count) {
                 int m = (int)std::min((int32_t)MAXBLOCK, count - off);
@@ -1365,7 +1399,13 @@ static void processReplacing(AEffect *e, float **in, float **out, int32_t count)
                 for (int i = 0; i < m; i++) mbuf[off + i] = (float)n->dout[(size_t)i];
                 off += m;
             }
-        } /* else: reloading, or no model -- dry, pass mbuf through unmodeled */
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
+            double used = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+            float share = (float)(used * n->sr / (double)count);
+            /* ~0.1 s time constant at 44.1k/128; the first blocks after a load run cold and are skipped */
+            if (++n->load_blocks > OVERLOAD_SKIP) n->load_avg += 0.08f * (share - n->load_avg);
+            if (n->load_blocks > OVERLOAD_SKIP + 20 && n->load_avg > OVERLOAD_LIMIT) n->overloaded.store(true);
+        } /* else: reloading, no model, or too heavy for this device -- dry, pass mbuf through unmodeled */
     }
 
     n->tone.update(mapRange(n->p[P_BASS], TONE_MIN_DB, TONE_MAX_DB),

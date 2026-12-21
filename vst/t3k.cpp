@@ -4,10 +4,18 @@
  * tab reporting "no network library" -- on a system without it, and the build needs no curl
  * headers. Option numbers are curl's stable ABI values (curl/curl.h).
  *
- * Sign-in: the tab shows http://<lan-ip>:8090. That page links to /login, which redirects the
- * phone to Tone3000's OAuth consent with a PKCE challenge; Tone3000 sends it back to /callback on
- * the same host:port the phone used, where the code is exchanged for tokens. Tokens persist in
- * /storage/nam-tone3000/tokens.json and are refreshed (rotating refresh token) before API calls.
+ * Sign-in: OAuth device authorization (RFC 8628). A request from the TONE3000 tab while signed
+ * out makes the worker fetch a user code; the tab shows "tone3000.com/activate" and the code, the
+ * user enters it on any phone or computer, and the worker polls /oauth/token until it is approved.
+ * Nothing has to reach the MPC over the LAN, so browsers that insist on https work (issue #5: the
+ * old PKCE redirect back to http://<lan-ip>:8090/callback failed with ERR_SSL_PROTOCOL_ERROR).
+ * The page on LAN port 8090 is kept as a shortcut: it shows the same code and a one-tap link. It
+ * answers http:// and https:// on the same port (the first byte tells them apart); https uses the
+ * device's libssl and a self-signed certificate made once with its openssl, so a browser warns and
+ * the user clicks through. With MPC Gateway installed the page is also at https://<device>/nam/,
+ * behind the gateway's password and certificate (a routes.d file written at start).
+ * Tokens persist in /storage/nam-tone3000/tokens.json and are refreshed (rotating refresh token)
+ * before API calls.
  *
  * Threads: one worker (API calls, downloads) and one tiny HTTP server, both process-wide and
  * refcounted by start()/stop(). Every blocking call has a timeout or checks g_run, so stop() --
@@ -37,9 +45,13 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 namespace t3k {
 namespace {
@@ -53,6 +65,7 @@ constexpr const char *CONF_DIR = "/storage/nam-tone3000";
  * client, no client secret); {"client_id": ...} in <CONF_DIR>/config.json overrides it. */
 constexpr const char *DEFAULT_CLIENT_ID = "t3k_pub_Yr1pHJdrZ65EglSR4mIf70WJ5wcazzjE";
 constexpr int LOGIN_PORT = 8090;
+constexpr const char *GATEWAY_DIR = "/data/mpc-addins/gateway";   /* MPC Gateway addin, if installed */
 
 /* ---------------- libcurl, loaded at runtime ---------------- */
 enum {
@@ -144,15 +157,6 @@ std::string urlenc(const std::string &s) {
     }
     return o;
 }
-std::string urldec(const std::string &s) {
-    std::string o;
-    for (size_t i = 0; i < s.size(); i++) {
-        if (s[i] == '%' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
-            o += (char)std::stoi(s.substr(i + 1, 2), nullptr, 16); i += 2;
-        } else o += s[i] == '+' ? ' ' : s[i];
-    }
-    return o;
-}
 std::string html_esc(const std::string &s) {
     std::string o;
     for (char ch : s) o += ch == '<' ? "&lt;" : ch == '>' ? "&gt;" : ch == '&' ? "&amp;" : ch == '"' ? "&quot;" : std::string(1, ch);
@@ -180,69 +184,6 @@ void write_file_atomic(const std::string &p, const std::string &data) {
     std::rename(tmp.c_str(), p.c_str());
 }
 
-/* ---------------- PKCE: SHA-256 + base64url ---------------- */
-struct Sha256 {
-    uint32_t st[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    unsigned char buf[64]; size_t n = 0; uint64_t bits = 0;
-    static uint32_t rotr(uint32_t x, int k) { return (x >> k) | (x << (32 - k)); }
-    void block(const unsigned char *d) {
-        static const uint32_t K[64] = {
-            0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-            0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-            0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-            0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-            0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-            0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-            0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-            0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
-        uint32_t m[64];
-        for (int i = 0; i < 16; i++) m[i] = (uint32_t)d[4 * i] << 24 | (uint32_t)d[4 * i + 1] << 16 | (uint32_t)d[4 * i + 2] << 8 | d[4 * i + 3];
-        for (int i = 16; i < 64; i++)
-            m[i] = m[i - 16] + (rotr(m[i - 15], 7) ^ rotr(m[i - 15], 18) ^ (m[i - 15] >> 3)) + m[i - 7] +
-                   (rotr(m[i - 2], 17) ^ rotr(m[i - 2], 19) ^ (m[i - 2] >> 10));
-        uint32_t a = st[0], b = st[1], c = st[2], dd = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
-        for (int i = 0; i < 64; i++) {
-            uint32_t t1 = h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + m[i];
-            uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
-            h = g; g = f; f = e; e = dd + t1; dd = c; c = b; b = a; a = t1 + t2;
-        }
-        st[0] += a; st[1] += b; st[2] += c; st[3] += dd; st[4] += e; st[5] += f; st[6] += g; st[7] += h;
-    }
-    void update(const std::string &s) {
-        for (unsigned char ch : s) { buf[n++] = ch; bits += 8; if (n == 64) { block(buf); n = 0; } }
-    }
-    std::string digest() {
-        uint64_t total = bits;
-        buf[n++] = 0x80;
-        if (n > 56) { while (n < 64) buf[n++] = 0; block(buf); n = 0; }
-        while (n < 56) buf[n++] = 0;
-        for (int i = 7; i >= 0; i--) buf[n++] = (unsigned char)(total >> (i * 8));
-        block(buf);
-        std::string out;
-        for (uint32_t w : st) for (int i = 3; i >= 0; i--) out += (char)(w >> (i * 8));
-        return out;
-    }
-};
-std::string b64url(const std::string &d) {
-    static const char *t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    std::string o;
-    for (size_t i = 0; i < d.size(); i += 3) {
-        uint32_t v = (uint32_t)(unsigned char)d[i] << 16;
-        if (i + 1 < d.size()) v |= (uint32_t)(unsigned char)d[i + 1] << 8;
-        if (i + 2 < d.size()) v |= (unsigned char)d[i + 2];
-        o += t[v >> 18 & 63]; o += t[v >> 12 & 63];
-        if (i + 1 < d.size()) o += t[v >> 6 & 63];
-        if (i + 2 < d.size()) o += t[v & 63];
-    }
-    return o;
-}
-std::string random_b64(size_t n) {
-    std::string raw(n, '\0');
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) { if (read(fd, raw.data(), n) != (ssize_t)n) {} close(fd); }
-    return b64url(raw);
-}
-
 /* ---------------- shared state ---------------- */
 struct Job { long long seq; const void *owner; bool download; int sort, page, page_size; long long tone_id; std::string name, dir; Filters filt; };
 
@@ -256,8 +197,14 @@ Status g_status;
 std::map<long long, Results> g_results;   /* last few answers, keyed by request seq */
 std::string g_client_id, g_access, g_refresh;
 long long g_expires_at = 0;
-std::string g_pkce_verifier, g_pkce_state, g_pkce_redirect;
-long long g_pkce_created = 0;
+/* Device sign-in. Runs only after a request from the tab found us signed out, and a code that
+ * expires is replaced at most DEV_RENEWALS times before the tab has to ask again, so an MPC left
+ * signed out with the plugin loaded doesn't poll Tone3000 forever. */
+constexpr int DEV_RENEWALS = 2;
+bool g_dev_active = false;
+std::string g_dev_code;          /* device_code; "" = none yet */
+long long g_dev_expires = 0, g_dev_next = 0;
+int g_dev_interval = 5, g_dev_renewals = 0;
 
 std::string tokens_path() { return std::string(CONF_DIR) + "/tokens.json"; }
 
@@ -297,10 +244,13 @@ void save_tokens_locked() {
 }
 /* POST /oauth/token and adopt the answer. Called without g_mtx held (network). Returns 200 on
  * success, else the HTTP status (-1 = transport failure, -2 = unusable reply). */
-long token_request(const std::string &body) {
+long token_request(const std::string &body, std::string *error = nullptr) {
     std::string resp;
     long code = http(std::string(API) + "/oauth/token", &body, "", &resp);
-    if (code != 200) return code;
+    if (code != 200) {
+        if (error) try { *error = json::parse(resp).value("error", std::string()); } catch (...) {}
+        return code;
+    }
     try {
         auto j = json::parse(resp);
         std::string at = j.value("access_token", std::string());
@@ -311,6 +261,8 @@ long token_request(const std::string &body) {
         if (!rt.empty()) g_refresh = rt;
         g_expires_at = (long long)time(nullptr) + j.value("expires_in", 3600LL) - 30;
         g_status.signed_in = true;
+        g_dev_active = false; g_dev_code.clear(); g_status.user_code.clear(); g_status.verify_url.clear();
+        g_status.signin_note.clear();
         save_tokens_locked();
         return 200;
     } catch (...) { return -2; }
@@ -336,6 +288,15 @@ std::string access_token(long *err) {
     }
     *err = code;
     return std::string();
+}
+
+/* Start (or restart, after it ran out) the device sign-in. Caller holds g_mtx. */
+void want_signin_locked() {
+    if (g_status.signed_in || (g_dev_active && g_dev_renewals == 0)) return;
+    if (!g_dev_active) { g_dev_code.clear(); g_dev_next = 0; g_status.signin_note.clear(); }
+    g_dev_active = true;
+    g_dev_renewals = 0;
+    g_cv.notify_all();
 }
 
 void set_status(long long seq, const std::string &state, const std::string &msg) {
@@ -364,7 +325,11 @@ void do_search(const Job &jb) {
     set_status(jb.seq, "searching", "");
     long terr;
     std::string tok = access_token(&terr);
-    if (tok.empty()) { set_status(jb.seq, terr ? "error" : "idle", terr ? http_error(terr) : ""); return; }   /* idle + signed out: status shows the login URL */
+    if (tok.empty()) {   /* idle + signed out: status shows the sign-in code */
+        if (!terr) { std::lock_guard<std::mutex> lk(g_mtx); want_signin_locked(); }
+        set_status(jb.seq, terr ? "error" : "idle", terr ? http_error(terr) : "");
+        return;
+    }
     std::string url = std::string(API) + (jb.sort == 3 ? "/tones/favorited?" : "/tones/search?format=nam&sort=" +
                       std::string(jb.sort == 1 ? "newest" : jb.sort == 2 ? "downloads-all-time" : "trending") + "&") +
                       "page=" + std::to_string(jb.page < 1 ? 1 : jb.page) + "&page_size=" + std::to_string(jb.page_size);
@@ -419,7 +384,11 @@ void do_download(const Job &jb) {
     set_status(jb.seq, "downloading", "");
     long terr;
     std::string tok = access_token(&terr);
-    if (tok.empty()) { set_status(jb.seq, "error", terr ? http_error(terr) : "sign in first"); return; }
+    if (tok.empty()) {
+        if (!terr) { std::lock_guard<std::mutex> lk(g_mtx); want_signin_locked(); }
+        set_status(jb.seq, "error", terr ? http_error(terr) : "sign in first");
+        return;
+    }
     /* Without architecture, /models returns A1 + custom only, so a tone found under the A2 filters
      * would download its heavy A1 captures. It has no sizes parameter either; A2 captures come back
      * with size null (one slimmable file, run at QUALITY's size), so only an explicit size is checked. */
@@ -467,29 +436,184 @@ void do_download(const Job &jb) {
     g_status.last_download = pack.empty() ? last : pack;
 }
 
+/* One step of the device sign-in, if it is due: fetch a code, or ask whether it was approved. */
+void device_step() {
+    std::string cid, dcode;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        if (!g_dev_active || g_status.signed_in) { g_dev_active = false; return; }
+        long long now = (long long)time(nullptr);
+        if (now < g_dev_next) return;
+        if (!g_dev_code.empty() && now >= g_dev_expires) {   /* code ran out unused */
+            g_dev_code.clear(); g_status.user_code.clear(); g_status.verify_url.clear();
+            if (++g_dev_renewals > DEV_RENEWALS) {
+                g_dev_active = false;
+                g_status.signin_note = "code expired";
+                return;
+            }
+        }
+        cid = g_client_id; dcode = g_dev_code;
+    }
+    if (dcode.empty()) {
+        std::string body = "client_id=" + urlenc(cid), resp;
+        long code = http(std::string(API) + "/oauth/device_authorization", &body, "", &resp);
+        std::lock_guard<std::mutex> lk(g_mtx);
+        long long now = (long long)time(nullptr);
+        try {
+            auto j = json::parse(resp);
+            if (code != 200 || j.value("device_code", std::string()).empty()) throw 0;
+            g_dev_code = j.value("device_code", std::string());
+            g_status.user_code = j.value("user_code", std::string());
+            g_status.verify_url = j.value("verification_uri_complete", j.value("verification_uri", std::string()));
+            g_dev_expires = now + j.value("expires_in", 600LL);
+            g_dev_interval = std::max(1, j.value("interval", 5));
+            g_dev_next = now + g_dev_interval;
+            g_status.signin_note.clear();
+        } catch (...) {
+            g_status.signin_note = code == 200 ? "bad reply from Tone3000" : http_error(code);
+            g_dev_next = now + 15;   /* offline or refused: try again shortly */
+        }
+        return;
+    }
+    std::string err;
+    long code = token_request("grant_type=" + urlenc("urn:ietf:params:oauth:grant-type:device_code") + "&device_code=" + urlenc(dcode) +
+                              "&client_id=" + urlenc(cid), &err);
+    if (code == 200) return;   /* token_request ended the flow */
+    std::lock_guard<std::mutex> lk(g_mtx);
+    long long now = (long long)time(nullptr);
+    if (dcode != g_dev_code) return;
+    if (err == "slow_down") g_dev_interval += 5;
+    if (err == "expired_token" || err == "access_denied") g_dev_expires = now;   /* next step treats it as run out */
+    else if (code > 0 && err != "authorization_pending" && err != "slow_down") {   /* invalid_client, invalid_grant, ... */
+        g_dev_active = false; g_dev_code.clear(); g_status.user_code.clear(); g_status.verify_url.clear();
+        g_status.signin_note = err.empty() ? http_error(code) : err;
+        return;
+    }
+    g_dev_next = now + g_dev_interval;
+}
+
 void worker_main() {
     while (true) {
         Job jb;
+        bool have = false;
         {
             std::unique_lock<std::mutex> lk(g_mtx);
-            g_cv.wait(lk, [] { return !g_run.load() || !g_jobs.empty(); });
+            auto ready = [] { return !g_run.load() || !g_jobs.empty(); };
+            if (g_dev_active) {
+                long long wait_s = std::max(0LL, g_dev_next - (long long)time(nullptr));
+                g_cv.wait_for(lk, std::chrono::seconds(wait_s), ready);
+            } else g_cv.wait(lk, [&] { return ready() || g_dev_active; });
             if (!g_run.load()) return;
-            jb = g_jobs.front();
-            g_jobs.pop_front();
+            if (!g_jobs.empty()) { jb = g_jobs.front(); g_jobs.pop_front(); have = true; }
         }
-        if (!load_curl()) { set_status(jb.seq, "error", "libcurl not found"); continue; }
-        if (jb.download) do_download(jb);
-        else do_search(jb);
+        if (!load_curl()) { if (have) set_status(jb.seq, "error", "libcurl not found"); else { std::lock_guard<std::mutex> lk(g_mtx); g_dev_active = false; } continue; }
+        if (have) { if (jb.download) do_download(jb); else do_search(jb); }
+        device_step();
     }
 }
 
 /* ---------------- sign-in web page (LAN :8090) ---------------- */
-void send_all(int fd, const std::string &s) {
-    size_t off = 0;
-    while (off < s.size()) { ssize_t w = send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL); if (w <= 0) return; off += (size_t)w; }
+
+/* TLS for the page: libssl (OpenSSL 3, or 1.1) loaded at runtime, like libcurl. The certificate is
+ * self-signed and made once, the first time a browser asks for https; if libssl or openssl is
+ * missing, https connections are just closed and plain http keeps working. */
+struct Ssl {
+    void *h = nullptr, *ctx = nullptr;
+    bool tried = false;
+    const void *(*server_method)() = nullptr;
+    void *(*ctx_new)(const void *) = nullptr;
+    int (*use_chain)(void *, const char *) = nullptr;
+    int (*use_key)(void *, const char *, int) = nullptr;
+    void *(*ssl_new)(void *) = nullptr;
+    int (*set_fd)(void *, int) = nullptr;
+    int (*accept)(void *) = nullptr;
+    int (*read)(void *, void *, int) = nullptr;
+    int (*write)(void *, const void *, int) = nullptr;
+    int (*shutdown)(void *) = nullptr;
+    void (*free_)(void *) = nullptr;
+} S;
+/* Run openssl to make the key and certificate. Called from the server thread only. */
+bool make_cert(const std::string &dir, const std::string &cert, const std::string &key) {
+    const char *bin = nullptr;
+    for (const char *b : {"/usr/bin/openssl", "/bin/openssl", "/usr/local/bin/openssl"})
+        if (access(b, X_OK) == 0) { bin = b; break; }
+    if (!bin) return false;
+    mkdir(dir.c_str(), 0700);
+    std::string ct = cert + ".tmp", kt = key + ".tmp", san = "subjectAltName=IP:" + lan_ip() + ",IP:127.0.0.1,DNS:localhost";
+    const char *argv[] = {bin, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                          "-days", "3650", "-subj", "/CN=NAM Tone3000 sign-in", "-addext", san.c_str(),
+                          "-keyout", kt.c_str(), "-out", ct.c_str(), nullptr};
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    pid_t pid;
+    int rc = posix_spawn(&pid, bin, &fa, nullptr, (char *const *)argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    int st = 0;
+    if (rc != 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        unlink(ct.c_str()); unlink(kt.c_str());
+        return false;
+    }
+    chmod(kt.c_str(), 0600);
+    return rename(kt.c_str(), key.c_str()) == 0 && rename(ct.c_str(), cert.c_str()) == 0;
 }
-void reply(int fd, const std::string &status, const std::string &body, const std::string &extra = "") {
-    send_all(fd, "HTTP/1.1 " + status + "\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + std::to_string(body.size()) +
+bool ssl_ready() {
+    if (S.tried) return S.ctx != nullptr;
+    S.tried = true;
+    for (const char *name : {"libssl.so.3", "libssl.so.1.1", "libssl.so"})
+        if ((S.h = dlopen(name, RTLD_NOW | RTLD_LOCAL))) break;
+    if (!S.h) return false;
+    S.server_method = (const void *(*)())dlsym(S.h, "TLS_server_method");
+    S.ctx_new = (void *(*)(const void *))dlsym(S.h, "SSL_CTX_new");
+    S.use_chain = (int (*)(void *, const char *))dlsym(S.h, "SSL_CTX_use_certificate_chain_file");
+    S.use_key = (int (*)(void *, const char *, int))dlsym(S.h, "SSL_CTX_use_PrivateKey_file");
+    S.ssl_new = (void *(*)(void *))dlsym(S.h, "SSL_new");
+    S.set_fd = (int (*)(void *, int))dlsym(S.h, "SSL_set_fd");
+    S.accept = (int (*)(void *))dlsym(S.h, "SSL_accept");
+    S.read = (int (*)(void *, void *, int))dlsym(S.h, "SSL_read");
+    S.write = (int (*)(void *, const void *, int))dlsym(S.h, "SSL_write");
+    S.shutdown = (int (*)(void *))dlsym(S.h, "SSL_shutdown");
+    S.free_ = (void (*)(void *))dlsym(S.h, "SSL_free");
+    if (!(S.server_method && S.ctx_new && S.use_chain && S.use_key && S.ssl_new && S.set_fd && S.accept && S.read && S.write &&
+          S.shutdown && S.free_))
+        return false;
+    std::string dir = std::string(CONF_DIR) + "/https", cert = dir + "/cert.pem", key = dir + "/key.pem";
+    if ((access(cert.c_str(), R_OK) != 0 || access(key.c_str(), R_OK) != 0) && !make_cert(dir, cert, key)) return false;
+    void *ctx = S.ctx_new(S.server_method());
+    if (!ctx) return false;
+    if (S.use_chain(ctx, cert.c_str()) != 1 || S.use_key(ctx, key.c_str(), 1 /* SSL_FILETYPE_PEM */) != 1) return false;   /* ctx leaks once; harmless */
+    S.ctx = ctx;
+    return true;
+}
+
+/* With MPC Gateway installed, put this page behind it at /nam/. Caddy reads routes.d when it
+ * (re)starts, so a first install shows up there after MPC's next start. */
+void write_gateway_route() {
+    struct stat st;
+    if (stat(GATEWAY_DIR, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    std::string dir = std::string(GATEWAY_DIR) + "/routes.d", path = dir + "/nam-tone3000.caddy";
+    std::string body = "# Written by the NAM plugin (jacob-sabella/mpc-vst-nam): its Tone3000 sign-in page at /nam/.\n"
+                       "redir /nam /nam/\n"
+                       "handle_path /nam/* {\n\treverse_proxy 127.0.0.1:" + std::to_string(LOGIN_PORT) + "\n}\n";
+    if (read_file(path) == body) return;
+    mkdir(dir.c_str(), 0755);
+    write_file_atomic(path, body);
+}
+
+struct Conn { int fd; void *ssl = nullptr; };
+void send_all(Conn &c, const std::string &s) {
+    size_t off = 0;
+    while (off < s.size()) {
+        long w = c.ssl ? S.write(c.ssl, s.data() + off, (int)std::min<size_t>(s.size() - off, 1 << 20))
+                       : (long)send(c.fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
+        if (w <= 0) return;
+        off += (size_t)w;
+    }
+}
+void reply(Conn &c, const std::string &status, const std::string &body, const std::string &extra = "") {
+    send_all(c, "HTTP/1.1 " + status + "\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + std::to_string(body.size()) +
                  "\r\nCache-Control: no-store\r\nConnection: close\r\n" + extra + "\r\n" + body);
 }
 /* Same synthwave palette as the plugin skin (layout.conf theme_*). */
@@ -509,100 +633,72 @@ std::string page(const std::string &inner) {
            ".btn:active{transform:translateY(1px)}a.quiet{color:var(--dim);font-size:14px}"
            "</style></head><body><main>" + inner + "</main></body></html>";
 }
-void serve_home(int fd) {
-    Status st = status();
+void serve_home(Conn &fd) {
+    Status st;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        want_signin_locked();   /* opening this page asks for a code too */
+        st = g_status;
+    }
     std::string h = "<p class=eyebrow>Neural Amp Modeler</p><h1>Tone3000 on your MPC</h1>";
     if (st.signed_in) {
         h += "<div class=card><div class=row><span>Account</span><span class=ok>Signed in</span></div>";
         if (!st.last_download.empty()) h += "<div class=row><span>Last download</span><span>" + html_esc(st.last_download) + "</span></div>";
         h += "</div><p>Browse and download from the plugin's TONE3000 tab. Captures land in BROWSE right away.</p>"
-             "<a class=quiet href=/signout>Sign out</a>";
-    } else {
-        h += "<p>Sign in once and the plugin can search and download captures straight onto the MPC.</p>"
-             "<a class=btn href=/login>Sign in with Tone3000</a>";
-    }
-    reply(fd, "200 OK", page(h));
-}
-void serve_login(int fd, const std::string &host) {
-    std::string url;
-    {
-        std::lock_guard<std::mutex> lk(g_mtx);
-        load_config_locked();   /* pick up a config.json override edited since the plugin loaded */
-        g_pkce_verifier = random_b64(32);
-        g_pkce_state = random_b64(16);
-        g_pkce_created = (long long)time(nullptr);
-        /* Come back to whatever address the phone reached us on -- it's the one that works. */
-        g_pkce_redirect = "http://" + (host.empty() ? lan_ip() + ":" + std::to_string(LOGIN_PORT) : host) + "/callback";
-        Sha256 sh; sh.update(g_pkce_verifier);
-        url = std::string(API) + "/oauth/authorize?client_id=" + urlenc(g_client_id) + "&redirect_uri=" + urlenc(g_pkce_redirect) +
-              "&response_type=code&code_challenge=" + urlenc(b64url(sh.digest())) + "&code_challenge_method=S256&state=" +
-              urlenc(g_pkce_state);
-    }
-    reply(fd, "302 Found", "", "Location: " + url + "\r\n");
-}
-std::string qget(const std::string &q, const std::string &key) {
-    size_t pos = 0;
-    while (pos <= q.size()) {
-        size_t amp = q.find('&', pos);
-        std::string kv = q.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
-        if (kv.compare(0, key.size() + 1, key + "=") == 0) return urldec(kv.substr(key.size() + 1));
-        if (amp == std::string::npos) break;
-        pos = amp + 1;
-    }
-    return std::string();
-}
-void serve_callback(int fd, const std::string &q) {
-    std::string code = qget(q, "code"), state = qget(q, "state"), verifier, redirect, cid;
-    bool ok;
-    {
-        std::lock_guard<std::mutex> lk(g_mtx);
-        ok = !code.empty() && !g_pkce_state.empty() && state == g_pkce_state && time(nullptr) - g_pkce_created < 600;
-        verifier = g_pkce_verifier; redirect = g_pkce_redirect; cid = g_client_id;
-        if (ok) g_pkce_state.clear();
-    }
-    std::string err = qget(q, "error_description").empty() ? qget(q, "error") : qget(q, "error_description");
-    if (ok && load_curl() &&
-        200 == token_request("grant_type=authorization_code&code=" + urlenc(code) + "&code_verifier=" + urlenc(verifier) +
-                      "&redirect_uri=" + urlenc(redirect) + "&client_id=" + urlenc(cid))) {
-        reply(fd, "200 OK", page("<p class=eyebrow>Neural Amp Modeler</p><h1>You're signed in</h1>"
-                                 "<p>Head back to the MPC -- the TONE3000 tab is ready. You can close this tab.</p>"));
+             "<a class=quiet href=signout>Sign out</a>";
+        reply(fd, "200 OK", page(h));
         return;
     }
-    reply(fd, "200 OK", page("<p class=eyebrow>Neural Amp Modeler</p><h1>Sign-in didn't finish</h1><p>" +
-                             html_esc(!err.empty() ? err : ok ? "Tone3000 didn't accept the sign-in code." :
-                                                            "This sign-in link expired or was already used.") +
-                             "</p><a class=btn href=/login>Try again</a>"));
+    if (!st.user_code.empty())
+        h += "<p>Go to <b>tone3000.com/activate</b> on any phone or computer and enter this code. The MPC signs in "
+             "by itself once you approve it.</p><div class=card><div class=row><span>Code</span><span class=ok>" +
+             html_esc(st.user_code) + "</span></div></div><a class=btn href=\"" + html_esc(st.verify_url) +
+             "\">Sign in with Tone3000</a>";
+    else
+        h += "<p>" + html_esc(st.signin_note.empty() ? "Getting a sign-in code..." : "Couldn't get a sign-in code: " + st.signin_note) + "</p>";
+    /* Refresh until signed in: the code shows up, then the page flips to "Signed in". */
+    reply(fd, "200 OK", page(h), "Refresh: 5\r\n");
 }
-void serve_signout(int fd) {
+void serve_signout(Conn &fd) {
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         g_access.clear(); g_refresh.clear(); g_expires_at = 0; g_status.signed_in = false;
         save_tokens_locked();
     }
-    reply(fd, "302 Found", "", "Location: /\r\n");
+    reply(fd, "302 Found", "", "Location: ./\r\n");   /* relative: the gateway serves this page under /nam/ */
 }
 void handle(int fd) {
-    std::string req;
+    timeval tv{3, 0};   /* a slow or silent client can hold the server (and stop()) for 3 s at most */
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    Conn c{fd};
     char buf[2048];
     pollfd p{fd, POLLIN, 0};
-    while (req.find("\r\n\r\n") == std::string::npos && req.size() < 8192 && poll(&p, 1, 3000) > 0) {
-        ssize_t r = recv(fd, buf, sizeof buf, 0);
+    if (poll(&p, 1, 3000) <= 0 || recv(fd, buf, 1, MSG_PEEK) != 1) return;
+    if ((unsigned char)buf[0] == 0x16) {   /* TLS ClientHello: https:// */
+        if (!ssl_ready()) return;
+        c.ssl = S.ssl_new(S.ctx);
+        if (!c.ssl) return;
+        S.set_fd(c.ssl, fd);
+        if (S.accept(c.ssl) != 1) { S.free_(c.ssl); return; }   /* e.g. the browser refused the certificate */
+    }
+    std::string req;
+    while (req.find("\r\n\r\n") == std::string::npos && req.size() < 8192) {
+        long r = c.ssl ? S.read(c.ssl, buf, sizeof buf) : (long)recv(fd, buf, sizeof buf, 0);
         if (r <= 0) break;
         req.append(buf, (size_t)r);
     }
     size_t sp1 = req.find(' '), sp2 = sp1 == std::string::npos ? sp1 : req.find(' ', sp1 + 1);
-    if (sp2 == std::string::npos) return;
-    std::string target = req.substr(sp1 + 1, sp2 - sp1 - 1), path = target, q;
-    if (size_t qm = target.find('?'); qm != std::string::npos) { path = target.substr(0, qm); q = target.substr(qm + 1); }
-    std::string host;
-    for (const char *key : {"\r\nHost: ", "\r\nhost: "})
-        if (size_t hp = req.find(key); hp != std::string::npos) { host = req.substr(hp + strlen(key), req.find("\r\n", hp + 2) - hp - strlen(key)); break; }
-    if (path == "/login") serve_login(fd, host);
-    else if (path == "/callback") serve_callback(fd, q);
-    else if (path == "/signout") serve_signout(fd);
-    else serve_home(fd);
+    if (sp2 != std::string::npos) {
+        std::string path = req.substr(sp1 + 1, sp2 - sp1 - 1);
+        path = path.substr(0, path.find('?'));
+        if (path == "/signout") serve_signout(c);
+        else serve_home(c);
+    }
+    if (c.ssl) { S.shutdown(c.ssl); S.free_(c.ssl); }
 }
 void server_main() {
+    write_gateway_route();
     int ls = -1;
     while (g_run.load()) {
         if (ls < 0) {   /* (re)bind; another process holding the port just means retry later */

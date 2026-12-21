@@ -1,5 +1,6 @@
-/* t3k.h -- Tone3000 client living inside nam_vst.so: OAuth PKCE sign-in (served from a tiny
- * built-in web page on LAN port 8090), tone search, and capture download.
+/* t3k.h -- Tone3000 client living inside nam_vst.so: OAuth device sign-in (a code entered at
+ * tone3000.com/activate, also shown on a tiny built-in web page on LAN port 8090), tone search,
+ * and capture download.
  *
  * One process-wide service shared by every plugin instance (one login, one worker, one port).
  * Instances call start()/stop() in pairs; the threads exit once the last instance stops, so the
@@ -23,7 +24,10 @@ struct Results {
 struct Status {
     long long seq = 0;          /* request the state/message below belong to */
     bool signed_in = false;
-    std::string login_url;      /* http://<lan-ip>:8090 -- open on a phone to sign in */
+    std::string login_url;      /* http://<lan-ip>:8090 -- the same code, with a one-tap link */
+    std::string user_code;      /* while signed out: the code to enter at tone3000.com/activate, "" = none yet */
+    std::string verify_url;     /* tone3000.com/activate?user_code=... */
+    std::string signin_note;    /* why there is no code: "code expired", "no network", ... */
     std::string state = "idle"; /* idle | searching | downloading | error */
     std::string message;        /* error text, "i/N" progress, or the saved count after a download */
     std::string last_download;  /* folder (pack) or file the last download landed in, relative to models */
