@@ -16,9 +16,9 @@
  *
  * Models are discovered at load in the first existing of: $NAM_MODELS_DIR, <dir of this .so>/models.
  * Cab IRs use the same search order under NAM_CABS_DIR / <dir of this .so>/cabs, loading mono .wav files (16/24/32-bit PCM or float),
- * truncated to CAB_MAXTAPS samples (~93ms @44.1kHz) -- direct time-domain convolution, so longer
- * IRs are capped rather than resampled/streamed; this covers the vast majority of real cab IR packs
- * and keeps the worst case around 180M MACs/sec, comfortably inside the RK3288's budget.
+ * truncated to CAB_MAXTAPS samples (~93ms @44.1kHz), which covers the vast majority of real cab IR packs.
+ * The convolution is zero-latency partitioned FFT (cab_conv.h): about 2% of a Key 37 core for a full-length IR,
+ * where the direct form took about 14%.
  *
  * Pitch shift is a time-domain splicing shifter with correlation-chosen splice points (see
  * pitch_shift.h): no FFT, so it stays cheap and low-latency (~2-11ms) for playing through live.
@@ -48,6 +48,7 @@
 #include <strings.h>
 #include <filesystem>
 #include <fstream>
+#include "cab_conv.h"
 #include "pitch_shift.h"
 #include <sstream>
 #include <sys/stat.h>
@@ -434,13 +435,13 @@ struct ToneStack {
     }
 };
 
-/* ---- Cab IR: direct time-domain convolution, capped at CAB_MAXTAPS. ---- */
+/* ---- Cab IR: partitioned FFT convolution (cab_conv.h), capped at CAB_MAXTAPS. ---- */
 struct CabIR {
     std::string dir;
     std::vector<std::string> names;
     int idx = 0;
     std::mutex mtx;
-    std::vector<float> taps, hist, combined;
+    std::unique_ptr<CabConv> conv;   /* null until an IR loads */
 
     void enumerate() {
         dir = cabs_dir();
@@ -455,30 +456,21 @@ struct CabIR {
         if (i < 0) i = 0;
         if (i >= (int)names.size()) i = (int)names.size() - 1;
         std::string path = dir + "/" + names[i] + ".wav";
-        std::vector<float> freshTaps = load_wav_mono(path, CAB_MAXTAPS);
-        std::reverse(freshTaps.begin(), freshTaps.end());   /* stored time-reversed, see process() */
-        std::vector<float> freshHist(freshTaps.size(), 0.f);
-        std::lock_guard<std::mutex> lk(mtx);
-        taps = std::move(freshTaps);
-        hist = std::move(freshHist);
-        idx = i;
+        std::vector<float> ir = load_wav_mono(path, CAB_MAXTAPS);
+        std::unique_ptr<CabConv> fresh;
+        if (!ir.empty()) { fresh = std::make_unique<CabConv>(); fresh->configure(ir.data(), (int)ir.size()); }
+        std::unique_ptr<CabConv> old;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            old = std::move(conv);   /* freed below, outside the lock the audio thread tries */
+            conv = std::move(fresh);
+            idx = i;
+        }
     }
     void process(float *buf, int32_t n) {
         std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
-        if (!lk.owns_lock() || taps.empty()) return;
-        size_t L = taps.size();
-        if (combined.size() < L + (size_t)n) combined.resize(L + n);
-        memcpy(combined.data(), hist.data(), L * sizeof(float));
-        memcpy(combined.data() + L, buf, (size_t)n * sizeof(float));
-        /* taps are time-reversed, so y[i] = sum_j taps[j] * x[i+1+j] is a forward dot product. */
-        const float *t = taps.data();
-        for (int32_t i = 0; i < n; i++) {
-            const float *x = combined.data() + i + 1;
-            float acc = 0.f;
-            for (size_t j = 0; j < L; j++) acc += t[j] * x[j];
-            buf[i] = acc;
-        }
-        memmove(hist.data(), combined.data() + n, L * sizeof(float));
+        if (!lk.owns_lock() || !conv) return;
+        conv->process(buf, n);
     }
 };
 

@@ -294,7 +294,8 @@ blocks) with `vst/build/bench`, as % of one core:
 | A1 feather | 8% | 11% | 9% |
 | LSTM | 4% | 10% | same |
 
-The pitch shifter adds about 1% of a core when it's on.
+The cab IR adds about 2–3% of a core when it's on (a full 4096-sample IR; it
+was about 14% before the switch to FFT convolution), and the pitch shifter about 1%.
 
 Standard A1 and full-size A2 fit because of a NEON patch to the vendored core
 ([src/VENDORED.md](src/VENDORED.md)): a hand-scheduled 8x4 multiply-accumulate
@@ -316,7 +317,7 @@ ssh root@<device-ip> 'NAM_MODELS_DIR=/storage/Synths/NAM/models BENCH_RT=1 /tmp/
   the TONE3000 tab browses by sort order plus the filters above, and the
   BROWSE tab by filter/pack. MAKE is a fixed list for the same reason.
 - Mono inside. The processed signal is the same on both outputs.
-- Cab IRs are truncated to ~93 ms (direct convolution).
+- Cab IRs are truncated to ~93 ms (4096 samples).
 - Parameters are append-only (see [How it works](#how-it-works)).
 - Developed on a Key 37. Other devices are only as tested as each
   release's `tested.json` says.
